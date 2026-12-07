@@ -20,8 +20,8 @@ package org.nuxeo.ecm.restapi.server.jaxrs;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
-import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
@@ -33,6 +33,7 @@ import static org.mockito.Mockito.when;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.Reader;
 import java.io.Serializable;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
@@ -42,6 +43,10 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Properties;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import jakarta.inject.Inject;
 import jakarta.servlet.http.HttpServletRequest;
@@ -60,6 +65,7 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.nuxeo.common.Environment;
 import org.nuxeo.ecm.automation.test.AutomationFeature;
@@ -67,15 +73,20 @@ import org.nuxeo.ecm.core.api.Blob;
 import org.nuxeo.ecm.core.api.Blobs;
 import org.nuxeo.ecm.core.api.CoreSession;
 import org.nuxeo.ecm.core.api.DocumentModel;
+import org.nuxeo.ecm.core.api.DocumentRef;
+import org.nuxeo.ecm.core.api.VersioningOption;
+import org.nuxeo.ecm.core.api.trash.TrashService;
 import org.nuxeo.ecm.core.api.security.ACE;
 import org.nuxeo.ecm.core.api.security.ACL;
 import org.nuxeo.ecm.core.api.security.ACP;
 import org.nuxeo.ecm.core.api.security.SecurityConstants;
+import org.nuxeo.ecm.core.io.download.DownloadHelper;
 import org.nuxeo.ecm.core.io.download.DownloadService;
 import org.nuxeo.ecm.core.test.CoreFeature;
 import org.nuxeo.ecm.core.test.DefaultRepositoryInit;
 import org.nuxeo.ecm.core.test.annotations.Granularity;
 import org.nuxeo.ecm.core.test.annotations.RepositoryConfig;
+import org.nuxeo.ecm.platform.usermanager.UserManager;
 import org.nuxeo.ecm.platform.web.common.RequestContext;
 import org.nuxeo.ecm.webengine.model.ResourceType;
 import org.nuxeo.ecm.webengine.model.WebContext;
@@ -87,7 +98,10 @@ import org.nuxeo.runtime.mockito.RuntimeService;
 import org.nuxeo.runtime.test.runner.Deploy;
 import org.nuxeo.runtime.test.runner.Features;
 import org.nuxeo.runtime.test.runner.FeaturesRunner;
+import org.nuxeo.runtime.transaction.TransactionHelper;
 import org.onlyoffice.sdk.service.settings.SettingsValidationService;
+import org.onlyoffice.service.LinkTokenService;
+import org.onlyoffice.service.LinkTokenService.Operation;
 
 @RunWith(FeaturesRunner.class)
 @Features({AutomationFeature.class, MockitoFeature.class})
@@ -100,7 +114,9 @@ public class TestOnlyofficeObject {
     private static final String SECRET = "secret";
     private static final String KEY_PROPERTY = "onlyoffice." + SettingsConstants.SECURITY_KEY;
     private static final String URL_PROPERTY = "onlyoffice." + SettingsConstants.URL;
+    private static final String EXTRA_PROPERTY = "onlyoffice.extra";
     private static final int SC_CONFLICT = 409;
+    private static final long OTHER_REQUEST_TIMEOUT_MS = 10000;
 
     @Mock
     @RuntimeService
@@ -118,6 +134,12 @@ public class TestOnlyofficeObject {
     @Inject
     private JwtManager jwtManager;
 
+    @Inject
+    private LinkTokenService linkTokenService;
+
+    @Inject
+    private UserManager userManager;
+
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final Map<String, Object> originalProperties = new HashMap<>();
     private HttpHeaders httpHeaders;
@@ -125,7 +147,7 @@ public class TestOnlyofficeObject {
 
     @Before
     public void setUp() throws IOException {
-        for (String name : new String[] {KEY_PROPERTY, URL_PROPERTY}) {
+        for (String name : new String[] {KEY_PROPERTY, URL_PROPERTY, EXTRA_PROPERTY}) {
             originalProperties.put(name, Framework.getProperties().get(name));
             Framework.getProperties().remove(name);
         }
@@ -222,6 +244,24 @@ public class TestOnlyofficeObject {
         return new ByteArrayInputStream(json.getBytes(StandardCharsets.UTF_8));
     }
 
+    private String link(final Operation operation, final String documentId, final String userName,
+                        final String documentKey) {
+        return linkTokenService.createToken(operation, documentId, userName, documentKey);
+    }
+
+    /** The link token Document Server gets in the callback url of an editing session with the key "key". */
+    private String callbackLink(final DocumentModel model) {
+        return link(Operation.CALLBACK, model.getId(), session.getPrincipal().getName(), "key");
+    }
+
+    private String downloadLink(final String documentId) {
+        return link(Operation.DOWNLOAD, documentId, session.getPrincipal().getName(), null);
+    }
+
+    private String testFileLink() {
+        return link(Operation.TEST_FILE, null, session.getPrincipal().getName(), null);
+    }
+
     private String downloadToken() {
         Map<String, Object> payload = new HashMap<>();
         payload.put("url", "http://nuxeo.example.com/download");
@@ -262,6 +302,26 @@ public class TestOnlyofficeObject {
         assertEquals("http://docs.example.com/", settingsManager.getSetting(SettingsConstants.URL));
         assertEquals(SECRET, settingsManager.getSetting(SettingsConstants.SECURITY_KEY));
         verify(validation).validateSettings();
+    }
+
+    @Test
+    public void postSettingsDoesNotPersistExtra() throws Exception {
+        OnlyofficeObject endpoint = endpoint(session);
+        SettingsValidationService validation = mock(SettingsValidationService.class);
+        when(validation.validateSettings()).thenReturn(Collections.emptyMap());
+        setField(endpoint, "settingsValidationService", validation);
+
+        // the settings page sends back the extra data it got with the settings
+        endpoint.setSettings(body("{\"url\":\"http://docs.example.com/\","
+                + "\"extra\":{\"pathApiUrl\":\"/web-apps/apps/api/documents/api.js\"},\"unknownField\":\"value\"}"));
+
+        Properties persisted = new Properties();
+        try (Reader reader = Files.newBufferedReader(settingsFile().toPath())) {
+            persisted.load(reader);
+        }
+        assertEquals("http://docs.example.com/", persisted.getProperty(URL_PROPERTY));
+        assertFalse(persisted.containsKey(EXTRA_PROPERTY));
+        assertNull(Framework.getProperty(EXTRA_PROPERTY));
     }
 
     @Test(expected = WebSecurityException.class)
@@ -325,6 +385,25 @@ public class TestOnlyofficeObject {
         assertFalse(json((Response) endpoint(session).getFilter(model.getId())).has("mode"));
     }
 
+    @Test
+    public void filterReturnsViewForVersion() throws Exception {
+        DocumentModel model = createFile("report.docx");
+        DocumentRef version = session.checkIn(model.getRef(), VersioningOption.MINOR, null);
+        session.save();
+
+        String versionId = session.getDocument(version).getId();
+        assertEquals("view", json((Response) endpoint(session).getFilter(versionId)).get("mode").asText());
+    }
+
+    @Test
+    public void filterReturnsViewForTrashedDocument() throws Exception {
+        DocumentModel model = createFile("report.docx");
+        Framework.getService(TrashService.class).trashDocument(model);
+        session.save();
+
+        assertEquals("view", json((Response) endpoint(session).getFilter(model.getId())).get("mode").asText());
+    }
+
     /**
      * The button label must match what the editor actually opens: PDF forms are editable (fillable) in the editor.
      */
@@ -351,7 +430,7 @@ public class TestOnlyofficeObject {
     public void callbackSucceeds() throws Exception {
         DocumentModel model = createFile("report.docx");
 
-        Response response = (Response) endpoint(session).postCallback(model.getId(),
+        Response response = (Response) endpoint(session).postCallback(model.getId(), callbackLink(model),
                 body("{\"status\":1,\"key\":\"key\"}"));
 
         assertEquals(Response.Status.OK.getStatusCode(), response.getStatus());
@@ -364,7 +443,7 @@ public class TestOnlyofficeObject {
         Framework.getProperties().put(KEY_PROPERTY, SECRET);
         DocumentModel model = createFile("report.docx");
 
-        Response response = (Response) endpoint(session).postCallback(model.getId(),
+        Response response = (Response) endpoint(session).postCallback(model.getId(), callbackLink(model),
                 body("{\"status\":1,\"key\":\"key\"}"));
 
         assertEquals(Response.Status.UNAUTHORIZED.getStatusCode(), response.getStatus());
@@ -384,7 +463,8 @@ public class TestOnlyofficeObject {
 
         OnlyofficeObject endpoint = endpoint(session);
         header(settingsManager.getSecurityHeader(), settingsManager.getSecurityPrefix() + token);
-        Response response = (Response) endpoint.postCallback(model.getId(), body("{\"status\":4}"));
+        Response response = (Response) endpoint.postCallback(model.getId(), callbackLink(model),
+                body("{\"status\":4}"));
 
         assertEquals(Response.Status.OK.getStatusCode(), response.getStatus());
         assertTrue("status from the signed payload is used", (session.getLockInfo(model.getRef()) != null));
@@ -394,7 +474,7 @@ public class TestOnlyofficeObject {
     public void permanentNuxeoErrorKeepsItsStatus() throws Exception {
         DocumentModel model = createFile(null);
 
-        Response response = (Response) endpoint(session).postCallback(model.getId(),
+        Response response = (Response) endpoint(session).postCallback(model.getId(), callbackLink(model),
                 body("{\"status\":2,\"key\":\"key\",\"url\":\"http://docs.example.com/file\"}"));
 
         assertEquals(SC_CONFLICT, response.getStatus());
@@ -410,19 +490,244 @@ public class TestOnlyofficeObject {
         doThrow(new IllegalStateException("boom")).when(failing).processCallback(any(), any());
         setField(endpoint, "callbackService", failing);
 
-        Response response = (Response) endpoint.postCallback(model.getId(), body("{\"status\":2}"));
+        Response response = (Response) endpoint.postCallback(model.getId(), callbackLink(model),
+                body("{\"status\":2,\"key\":\"key\",\"url\":\"http://docs.example.com/file\"}"));
 
         assertEquals(Response.Status.INTERNAL_SERVER_ERROR.getStatusCode(), response.getStatus());
-        assertEquals("boom", objectMapper.readTree((String) response.getEntity()).get("message").asText());
+        assertEquals(1, json(response).get("error").asInt());
+        assertFalse("the exception text is not sent back", json(response).has("message"));
+    }
+
+    @Test
+    public void transientErrorRollsBackTheTransaction() throws Exception {
+        DocumentModel model = createFile("report.docx");
+        OnlyofficeObject endpoint = endpoint(session);
+        CallbackService failing = mock(CallbackService.class);
+        when(failing.verifyCallback(any(), any())).thenAnswer(invocation -> invocation.getArgument(0));
+        doThrow(new IOException("Document Server unreachable")).when(failing).processCallback(any(), any());
+        setField(endpoint, "callbackService", failing);
+
+        try {
+            Response response = (Response) endpoint.postCallback(model.getId(), callbackLink(model),
+                    body("{\"status\":2,\"key\":\"key\",\"url\":\"http://docs.example.com/file\"}"));
+
+            assertEquals(Response.Status.INTERNAL_SERVER_ERROR.getStatusCode(), response.getStatus());
+            assertTrue("whatever was done before the failure must not be committed",
+                    TransactionHelper.isTransactionMarkedRollback());
+        } finally {
+            TransactionHelper.commitOrRollbackTransaction();
+            TransactionHelper.startTransaction();
+        }
+    }
+
+    @Test
+    public void permanentErrorCommitsTheTransaction() throws Exception {
+        DocumentModel model = createFile(null);
+
+        Response response = (Response) endpoint(session).postCallback(model.getId(), callbackLink(model),
+                body("{\"status\":2,\"key\":\"key\",\"url\":\"http://docs.example.com/file\"}"));
+
+        assertEquals(SC_CONFLICT, response.getStatus());
+        assertFalse("Document Server does not retry: the end of the editing session must be committed",
+                TransactionHelper.isTransactionMarkedRollback());
+    }
+
+    private void assertBadRequest(final OnlyofficeObject endpoint, final DocumentModel model, final String body)
+            throws IOException {
+        Response response = (Response) endpoint.postCallback(model.getId(), callbackLink(model), body(body));
+
+        assertEquals(body, Response.Status.BAD_REQUEST.getStatusCode(), response.getStatus());
+        assertEquals(body, 1, json(response).get("error").asInt());
+        assertFalse(body, json(response).has("message"));
+        assertNull(body, session.getLockInfo(model.getRef()));
+    }
+
+    @Test
+    public void callbackThatIsNotJsonObjectIsBadRequest() throws Exception {
+        DocumentModel model = createFile("report.docx");
+
+        for (String body : new String[] {"42", "[]", "\"x\"", "", "not json"}) {
+            assertBadRequest(endpoint(session), model, body);
+        }
+    }
+
+    @Test
+    public void callbackWithoutKnownStatusIsBadRequest() throws Exception {
+        DocumentModel model = createFile("report.docx");
+
+        for (String body : new String[] {"{\"key\":\"key\"}", "{\"status\":42,\"key\":\"key\"}",
+                "{\"status\":\"x\",\"key\":\"key\"}", "{\"status\":{},\"key\":\"key\"}"}) {
+            assertBadRequest(endpoint(session), model, body);
+        }
+    }
+
+    @Test
+    public void callbackToSaveWithoutUrlIsBadRequest() throws Exception {
+        DocumentModel model = createFile("report.docx");
+
+        assertBadRequest(endpoint(session), model, "{\"status\":2,\"key\":\"key\"}");
+        assertBadRequest(endpoint(session), model, "{\"status\":3,\"key\":\"key\",\"url\":\"\"}");
+    }
+
+    @Test
+    public void callbackWithHeaderTokenWithoutPayloadIsBadRequest() throws Exception {
+        Framework.getProperties().put(KEY_PROPERTY, SECRET);
+        DocumentModel model = createFile("report.docx");
+
+        Map<String, Object> callback = new HashMap<>();
+        callback.put("status", 1);
+        callback.put("key", "key");
+
+        OnlyofficeObject endpoint = endpoint(session);
+        header(settingsManager.getSecurityHeader(),
+                settingsManager.getSecurityPrefix() + jwtManager.createToken(callback, SECRET));
+        assertBadRequest(endpoint, model, "{\"status\":1}");
+
+        endpoint = endpoint(session);
+        header(settingsManager.getSecurityHeader(), settingsManager.getSecurityPrefix()
+                + jwtManager.createToken(Collections.singletonMap("payload", "not a callback"), SECRET));
+        assertBadRequest(endpoint, model, "{\"status\":1}");
+    }
+
+    private void assertUnauthorized(final DocumentModel model, final String linkToken) throws IOException {
+        Response response = (Response) endpoint(session).postCallback(model.getId(), linkToken,
+                body("{\"status\":1,\"key\":\"key\"}"));
+
+        assertEquals(Response.Status.UNAUTHORIZED.getStatusCode(), response.getStatus());
+        assertEquals(1, json(response).get("error").asInt());
+        assertNull(session.getLockInfo(model.getRef()));
+    }
+
+    @Test
+    public void callbackRequiresItsLinkToken() throws Exception {
+        DocumentModel model = createFile("report.docx");
+        String user = session.getPrincipal().getName();
+
+        assertUnauthorized(model, null);
+        assertUnauthorized(model, downloadLink(model.getId()));
+        assertUnauthorized(model, testFileLink());
+        assertUnauthorized(model, link(Operation.CALLBACK, createFile("other.docx").getId(), user, "key"));
+        assertUnauthorized(model, link(Operation.CALLBACK, model.getId(), "nobody", "key"));
+    }
+
+    @Test
+    public void callbackOfAnotherEditingSessionIsUnauthorized() throws Exception {
+        DocumentModel model = createFile("report.docx");
+
+        assertUnauthorized(model, link(Operation.CALLBACK, model.getId(), session.getPrincipal().getName(), "old"));
+    }
+
+    private void createUser() {
+        DocumentModel user = userManager.getBareUserModel();
+        user.setPropertyValue("user:username", USER);
+        userManager.createUser(user);
+    }
+
+    // Outside of a login, a session is a system one in test mode (not in production): these tests fail if the
+    // endpoints did not log in as the user of the link
+    @Test
+    public void callbackOfUserWhoMayOnlyReadIsForbidden() throws Exception {
+        createUser();
+        DocumentModel model = createFile("report.docx");
+        grant(model, SecurityConstants.READ);
+
+        Response response = (Response) endpoint(session).postCallback(model.getId(),
+                link(Operation.CALLBACK, model.getId(), USER, "key"), body("{\"status\":1,\"key\":\"key\"}"));
+
+        assertEquals(HttpServletResponse.SC_FORBIDDEN, response.getStatus());
+        assertNull(session.getLockInfo(model.getRef()));
+    }
+
+    @Test
+    public void callbackIsProcessedAsTheUserTheLinkWasIssuedTo() throws Exception {
+        createUser();
+        DocumentModel model = createFile("report.docx");
+        grant(model, SecurityConstants.READ_WRITE);
+
+        Response response = (Response) endpoint(session).postCallback(model.getId(),
+                link(Operation.CALLBACK, model.getId(), USER, "key"), body("{\"status\":1,\"key\":\"key\"}"));
+
+        assertEquals(Response.Status.OK.getStatusCode(), response.getStatus());
+        assertEquals(USER, session.getLockInfo(model.getRef()).getOwner());
     }
 
     // ------------------------------------------------------------------ download
+
+    /**
+     * BUG: Document Server's requests have no principal, and the user directory is not readable without one, so the
+     * user of the link was found only while in the principal cache, e.g. not after a restart.
+     */
+    @Test
+    public void linkUserIsFoundWhileNobodyIsLoggedIn() throws Exception {
+        createUser();
+        DocumentModel model = createFile("report.docx");
+        grant(model, SecurityConstants.READ);
+        String linkToken = link(Operation.DOWNLOAD, model.getId(), USER, null);
+        TransactionHelper.commitOrRollbackTransaction();
+        TransactionHelper.startTransaction();
+
+        // a thread of its own, as a request of Document Server comes in: nobody is logged in there; its failure, or
+        // not ending in time, fails the test with its own cause
+        ExecutorService documentServerRequest = Executors.newSingleThreadExecutor();
+        try {
+            Future<Integer> status = documentServerRequest.submit(() -> {
+                try {
+                    return ((Response) endpoint(session).getDownload(model.getId(), linkToken,
+                            mock(HttpServletRequest.class), mock(HttpServletResponse.class))).getStatus();
+                } finally {
+                    requestContext.dispose();
+                    requestContext = null;
+                }
+            });
+
+            assertEquals(Response.Status.OK.getStatusCode(),
+                    (int) status.get(OTHER_REQUEST_TIMEOUT_MS, TimeUnit.MILLISECONDS));
+        } finally {
+            documentServerRequest.shutdownNow();
+        }
+    }
+
+    @Test
+    public void downloadOfUserWhoMayNotReadIsRefused() throws Exception {
+        createUser();
+        DocumentModel model = createFile("report.docx");
+        ACP acp = model.getACP();
+        ACL acl = acp.getOrCreateACL(ACL.LOCAL_ACL);
+        acl.add(new ACE(session.getPrincipal().getName(), SecurityConstants.EVERYTHING, true));
+        acl.add(ACE.BLOCK);
+        session.setACP(model.getRef(), acp, true);
+        session.save();
+
+        Response response = (Response) endpoint(session).getDownload(model.getId(),
+                link(Operation.DOWNLOAD, model.getId(), USER, null), mock(HttpServletRequest.class),
+                mock(HttpServletResponse.class));
+
+        // as for a document that does not exist: the link does not tell that it does
+        assertEquals(Response.Status.NOT_FOUND.getStatusCode(), response.getStatus());
+        verify(downloadService, never()).downloadBlob(any(DownloadService.DownloadContext.class));
+    }
+
+    @Test
+    public void downloadRequiresItsLinkToken() throws Exception {
+        DocumentModel model = createFile("report.docx");
+
+        String otherDocument = downloadLink(createFile("other.docx").getId());
+        String unknownUser = link(Operation.DOWNLOAD, model.getId(), "nobody", null);
+
+        for (String linkToken : new String[] {null, callbackLink(model), testFileLink(), otherDocument, unknownUser}) {
+            Response response = (Response) endpoint(session).getDownload(model.getId(), linkToken,
+                    mock(HttpServletRequest.class), mock(HttpServletResponse.class));
+
+            assertEquals(Response.Status.UNAUTHORIZED.getStatusCode(), response.getStatus());
+        }
+        verify(downloadService, never()).downloadBlob(any(DownloadService.DownloadContext.class));
+    }
 
     @Test
     public void downloadStreamsDocumentContent() throws Exception {
         DocumentModel model = createFile("report.docx");
 
-        Response response = (Response) endpoint(session).getDownload(model.getId(),
+        Response response = (Response) endpoint(session).getDownload(model.getId(), downloadLink(model.getId()),
                 mock(HttpServletRequest.class), mock(HttpServletResponse.class));
 
         assertEquals(Response.Status.OK.getStatusCode(), response.getStatus());
@@ -430,8 +735,81 @@ public class TestOnlyofficeObject {
     }
 
     @Test
+    public void downloadIsNeverRenderedByTheBrowser() throws Exception {
+        DocumentModel model = createFile("page.html");
+        HttpServletRequest request = mock(HttpServletRequest.class);
+        when(request.getParameter("inline")).thenReturn("true");
+        HttpServletResponse response = mock(HttpServletResponse.class);
+
+        Response result = (Response) endpoint(session).getDownload(model.getId(), downloadLink(model.getId()),
+                request, response);
+
+        assertEquals(Response.Status.OK.getStatusCode(), result.getStatus());
+        ArgumentCaptor<DownloadService.DownloadContext> context =
+                ArgumentCaptor.forClass(DownloadService.DownloadContext.class);
+        verify(downloadService).downloadBlob(context.capture());
+        assertTrue(DownloadHelper.getRFC2231ContentDisposition(request, "page.html", context.getValue().getInline())
+                .startsWith("attachment"));
+        verify(response).setHeader("X-Content-Type-Options", "nosniff");
+        verify(response).setHeader("Content-Security-Policy", "sandbox");
+    }
+
+    @Test
+    public void downloadOfFormatUnknownToDocumentServerIsForbidden() throws Exception {
+        for (String fileName : new String[] {"image.svg", "script.js", "noextension"}) {
+            DocumentModel model = createFile(fileName);
+
+            Response response = (Response) endpoint(session).getDownload(model.getId(), downloadLink(model.getId()),
+                    mock(HttpServletRequest.class), mock(HttpServletResponse.class));
+
+            assertEquals(fileName, Response.Status.FORBIDDEN.getStatusCode(), response.getStatus());
+            session.removeDocument(model.getRef());
+            session.save();
+        }
+        verify(downloadService, never()).downloadBlob(any(DownloadService.DownloadContext.class));
+    }
+
+    @Test
+    public void downloadOfFormatWithUppercaseExtensionIsServed() throws Exception {
+        DocumentModel model = createFile("REPORT.DOCX");
+
+        Response response = (Response) endpoint(session).getDownload(model.getId(), downloadLink(model.getId()),
+                mock(HttpServletRequest.class), mock(HttpServletResponse.class));
+
+        assertEquals(Response.Status.OK.getStatusCode(), response.getStatus());
+        verify(downloadService).downloadBlob(any(DownloadService.DownloadContext.class));
+    }
+
+    @Test
+    public void downloadOfContentWithoutFileNameIsForbidden() throws Exception {
+        DocumentModel model = session.createDocumentModel("/", "doc", "File");
+        model.setPropertyValue("file:content", (Serializable) Blobs.createBlob("content"));
+        model = session.createDocument(model);
+        session.save();
+        assertNull(((Blob) model.getPropertyValue("file:content")).getFilename());
+
+        Response response = (Response) endpoint(session).getDownload(model.getId(), downloadLink(model.getId()),
+                mock(HttpServletRequest.class), mock(HttpServletResponse.class));
+
+        assertEquals(Response.Status.FORBIDDEN.getStatusCode(), response.getStatus());
+        verify(downloadService, never()).downloadBlob(any(DownloadService.DownloadContext.class));
+    }
+
+    @Test
+    public void downloadOfDocumentWithoutContentIsNotFound() throws Exception {
+        DocumentModel model = createFile(null);
+
+        Response response = (Response) endpoint(session).getDownload(model.getId(), downloadLink(model.getId()),
+                mock(HttpServletRequest.class), mock(HttpServletResponse.class));
+
+        assertEquals(HttpServletResponse.SC_NOT_FOUND, response.getStatus());
+        verify(downloadService, never()).downloadBlob(any(DownloadService.DownloadContext.class));
+    }
+
+    @Test
     public void downloadOfMissingDocumentIsNotFound() throws Exception {
-        Response response = (Response) endpoint(session).getDownload(UUID.randomUUID().toString(),
+        String id = UUID.randomUUID().toString();
+        Response response = (Response) endpoint(session).getDownload(id, downloadLink(id),
                 mock(HttpServletRequest.class), mock(HttpServletResponse.class));
 
         assertEquals(HttpServletResponse.SC_NOT_FOUND, response.getStatus());
@@ -442,13 +820,11 @@ public class TestOnlyofficeObject {
         Framework.getProperties().put(KEY_PROPERTY, SECRET);
         DocumentModel model = createFile("report.docx");
 
-        try {
-            endpoint(session).getDownload(model.getId(), mock(HttpServletRequest.class),
-                    mock(HttpServletResponse.class));
-            fail("Download without JWT must be rejected");
-        } catch (IOException e) {
-            verify(downloadService, never()).downloadBlob(any(DownloadService.DownloadContext.class));
-        }
+        Response response = (Response) endpoint(session).getDownload(model.getId(), downloadLink(model.getId()),
+                mock(HttpServletRequest.class), mock(HttpServletResponse.class));
+
+        assertEquals(Response.Status.UNAUTHORIZED.getStatusCode(), response.getStatus());
+        verify(downloadService, never()).downloadBlob(any(DownloadService.DownloadContext.class));
     }
 
     @Test
@@ -458,7 +834,8 @@ public class TestOnlyofficeObject {
 
         OnlyofficeObject endpoint = endpoint(session);
         header(settingsManager.getSecurityHeader(), settingsManager.getSecurityPrefix() + downloadToken());
-        Response response = (Response) endpoint.getDownload(model.getId(), mock(HttpServletRequest.class),
+        Response response = (Response) endpoint.getDownload(model.getId(), downloadLink(model.getId()),
+                mock(HttpServletRequest.class),
                 mock(HttpServletResponse.class));
 
         assertEquals(Response.Status.OK.getStatusCode(), response.getStatus());
@@ -472,19 +849,32 @@ public class TestOnlyofficeObject {
 
         OnlyofficeObject endpoint = endpoint(session);
         header(settingsManager.getSecurityHeader(), settingsManager.getSecurityPrefix() + downloadToken());
-        try {
-            endpoint.getDownload(model.getId(), mock(HttpServletRequest.class), mock(HttpServletResponse.class));
-            fail("Download with invalid JWT must be rejected");
-        } catch (IOException e) {
-            verify(downloadService, never()).downloadBlob(any(DownloadService.DownloadContext.class));
-        }
+        Response response = (Response) endpoint.getDownload(model.getId(), downloadLink(model.getId()),
+                mock(HttpServletRequest.class), mock(HttpServletResponse.class));
+
+        assertEquals(Response.Status.UNAUTHORIZED.getStatusCode(), response.getStatus());
+        verify(downloadService, never()).downloadBlob(any(DownloadService.DownloadContext.class));
+    }
+
+    @Test
+    public void downloadRejectsMalformedJwt() throws Exception {
+        Framework.getProperties().put(KEY_PROPERTY, SECRET);
+        DocumentModel model = createFile("report.docx");
+
+        OnlyofficeObject endpoint = endpoint(session);
+        header(settingsManager.getSecurityHeader(), settingsManager.getSecurityPrefix() + "not-a-jwt");
+        Response response = (Response) endpoint.getDownload(model.getId(), downloadLink(model.getId()),
+                mock(HttpServletRequest.class), mock(HttpServletResponse.class));
+
+        assertEquals(Response.Status.UNAUTHORIZED.getStatusCode(), response.getStatus());
+        verify(downloadService, never()).downloadBlob(any(DownloadService.DownloadContext.class));
     }
 
     // ------------------------------------------------------------------ test-txt
 
     @Test
     public void testFileIsServed() throws Exception {
-        Response response = (Response) endpoint(session).getTestFile();
+        Response response = (Response) endpoint(session).getTestFile(testFileLink());
 
         assertEquals(Response.Status.OK.getStatusCode(), response.getStatus());
         assertEquals("Test file for conversion", response.getEntity());
@@ -494,7 +884,7 @@ public class TestOnlyofficeObject {
     public void testFileRequiresJwtWhenSecurityEnabled() throws Exception {
         Framework.getProperties().put(KEY_PROPERTY, SECRET);
 
-        Response response = (Response) endpoint(session).getTestFile();
+        Response response = (Response) endpoint(session).getTestFile(testFileLink());
 
         assertEquals(Response.Status.UNAUTHORIZED.getStatusCode(), response.getStatus());
     }
@@ -506,11 +896,16 @@ public class TestOnlyofficeObject {
         OnlyofficeObject endpoint = endpoint(session);
         header(settingsManager.getSecurityHeader(), settingsManager.getSecurityPrefix() + downloadToken());
 
-        assertEquals(Response.Status.OK.getStatusCode(), ((Response) endpoint.getTestFile()).getStatus());
+        assertEquals(Response.Status.OK.getStatusCode(), ((Response) endpoint.getTestFile(testFileLink())).getStatus());
     }
 
-    @Test(expected = WebSecurityException.class)
-    public void testFileRequiresAdministrator() throws Exception {
-        endpoint(coreFeature.getCoreSession(USER)).getTestFile();
+    @Test
+    public void testFileRequiresItsLinkToken() throws Exception {
+        String download = downloadLink(createFile("report.docx").getId());
+
+        assertEquals(Response.Status.UNAUTHORIZED.getStatusCode(),
+                ((Response) endpoint(session).getTestFile(null)).getStatus());
+        assertEquals(Response.Status.UNAUTHORIZED.getStatusCode(),
+                ((Response) endpoint(session).getTestFile(download)).getStatus());
     }
 }

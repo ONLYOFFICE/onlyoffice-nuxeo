@@ -34,6 +34,7 @@ import jakarta.ws.rs.GET;
 import jakarta.ws.rs.POST;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.PathParam;
+import jakarta.ws.rs.QueryParam;
 import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.MediaType;
@@ -58,21 +59,25 @@ import com.onlyoffice.service.documenteditor.callback.CallbackService;
 import org.apache.commons.lang3.StringUtils;
 import org.json.JSONObject;
 import org.nuxeo.ecm.core.api.Blob;
+import org.nuxeo.ecm.core.api.CoreInstance;
 import org.nuxeo.ecm.core.api.CoreSession;
 import org.nuxeo.ecm.core.api.DocumentModel;
-import org.nuxeo.ecm.core.api.DocumentSecurityException;
 import org.nuxeo.ecm.core.api.IdRef;
 import org.nuxeo.ecm.core.api.NuxeoException;
 import org.nuxeo.ecm.core.api.NuxeoPrincipal;
 import org.nuxeo.ecm.core.api.blobholder.BlobHolder;
-import org.nuxeo.ecm.core.api.security.SecurityConstants;
 import org.nuxeo.ecm.core.io.download.DownloadService;
+import org.nuxeo.ecm.platform.usermanager.UserManager;
 import org.nuxeo.ecm.webengine.model.WebObject;
 import org.nuxeo.ecm.webengine.model.exceptions.WebSecurityException;
 import org.nuxeo.ecm.webengine.model.impl.DefaultObject;
 import org.nuxeo.runtime.api.Framework;
+import org.nuxeo.runtime.api.login.NuxeoLoginContext;
 import org.nuxeo.runtime.transaction.TransactionHelper;
 import org.onlyoffice.sdk.service.settings.SettingsValidationService;
+import org.onlyoffice.service.LinkTokenService;
+import org.onlyoffice.service.LinkTokenService.LinkToken;
+import org.onlyoffice.service.LinkTokenService.Operation;
 import org.onlyoffice.service.PermissionService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -88,6 +93,7 @@ public class OnlyofficeObject extends DefaultObject {
     private SettingsManager settingsManager;
     private JwtManager jwtManager;
     private DocumentManager documentManager;
+    private LinkTokenService linkTokenService;
 
     private final ObjectMapper objectMapper = new ObjectMapper();
 
@@ -101,6 +107,7 @@ public class OnlyofficeObject extends DefaultObject {
         settingsManager = Framework.getService(SettingsManager.class);
         jwtManager = Framework.getService(JwtManager.class);
         documentManager = Framework.getService(DocumentManager.class);
+        linkTokenService = Framework.getService(LinkTokenService.class);
     }
 
     @GET
@@ -211,11 +218,7 @@ public class OnlyofficeObject extends DefaultObject {
                 response.put("mode", "view");
             }
 
-            if (documentManager.isEditable(fileName) && permissionService.checkPermission(
-                    model,
-                    session.getPrincipal(),
-                    SecurityConstants.WRITE_PROPERTIES
-            )) {
+            if (documentManager.isEditable(fileName) && permissionService.canEdit(model, session.getPrincipal())) {
                 response.put("mode", "edit");
             }
         }
@@ -230,44 +233,60 @@ public class OnlyofficeObject extends DefaultObject {
     @Path("callback/{id}")
     @Consumes(MediaType.APPLICATION_JSON)
     @Produces(MediaType.APPLICATION_JSON)
-    public Object postCallback(final @PathParam("id") String id, final InputStream input) throws IOException {
+    public Object postCallback(final @PathParam("id") String id,
+                               final @QueryParam(LinkTokenService.PARAMETER) String linkToken,
+                               final InputStream input) {
         Status code = Status.OK;
-        Exception error = null;
-
-        Callback callback = objectMapper.readValue(input, Callback.class);
 
         try {
+            LinkToken link = linkTokenService.verifyToken(linkToken, Operation.CALLBACK, id);
+
+            Callback callback = objectMapper.readValue(input, Callback.class);
+
             String securityHeader = settingsManager.getSecurityHeader();
             List<String> values = getContext().getHttpHeaders().getRequestHeader(securityHeader);
             String authorizationHeader = values == null || values.isEmpty() ? null : values.get(0);
 
             callback = callbackService.verifyCallback(callback, authorizationHeader);
+            validateCallback(callback);
 
-            callbackService.processCallback(callback, id);
+            if (link.getDocumentKey() != null && !link.getDocumentKey().equals(callback.getKey())) {
+                throw new SecurityException("Link token issued for another editing session");
+            }
+
+            try (NuxeoLoginContext ignored = loginAs(link.getUserName())) {
+                callbackService.processCallback(callback, id);
+            }
         } catch (SecurityException | JWTVerificationException ex) {
             code = Status.UNAUTHORIZED;
-            error = ex;
-            logger.error("Security error while saving document " + id, ex);
+            logger.warn("Callback for document {} refused: {}", id, ex.toString());
+        } catch (JsonProcessingException ex) {
+            code = Status.BAD_REQUEST;
+            logger.warn("Callback for document {} refused, not a valid callback: {}", id, ex.getOriginalMessage());
         } catch (NuxeoException ex) {
             // Permanent errors (not found, forbidden, lock conflict) carry a 4xx status and are not retried by
             // Document Server; anything else stays 5xx so that transient failures are retried.
             Status status = Status.fromStatusCode(ex.getStatusCode());
             code = status != null ? status : Status.INTERNAL_SERVER_ERROR;
-            error = ex;
-            logger.error("Error while saving document " + id, ex);
+            if (code.getFamily() == Status.Family.CLIENT_ERROR) {
+                logger.warn("Callback for document {} refused: {}", id, ex.toString());
+            } else {
+                logger.error("Error while saving document " + id, ex);
+            }
         } catch (Exception ex) {
             code = Status.INTERNAL_SERVER_ERROR;
-            error = ex;
             logger.error("Error while saving document " + id, ex);
         }
 
-        HashMap<String, Object> response = new HashMap<String, Object>();
-        if (error != null) {
-            response.put("error", 1);
-            response.put("message", error.getMessage());
-        } else {
-            response.put("error", 0);
+        // Document Server retries a 5xx answer: nothing done before the failure (such as releasing the lock of the
+        // editing session) may be committed. A 4xx answer is final and keeps what was done.
+        if (code.getFamily() == Status.Family.SERVER_ERROR) {
+            TransactionHelper.setTransactionRollbackOnly();
         }
+
+        // Document Server reads only "error"; the reason stays in the log, not in the answer to the caller
+        HashMap<String, Object> response = new HashMap<String, Object>();
+        response.put("error", code == Status.OK ? 0 : 1);
 
         try {
             return Response.status(code).entity(new JSONObject(response).toString(2)).build();
@@ -277,64 +296,90 @@ public class OnlyofficeObject extends DefaultObject {
         }
     }
 
+    // A status the SDK does not know is deserialized as null, as is the callback from a header token without
+    // "payload"
+    private static void validateCallback(final Callback callback) {
+        if (callback == null) {
+            throw new NuxeoException("Callback is empty", HttpServletResponse.SC_BAD_REQUEST);
+        }
+
+        com.onlyoffice.model.documenteditor.callback.Status status = callback.getStatus();
+        if (status == null) {
+            throw new NuxeoException("Callback has no known status", HttpServletResponse.SC_BAD_REQUEST);
+        }
+
+        if ((status == com.onlyoffice.model.documenteditor.callback.Status.SAVE
+                || status == com.onlyoffice.model.documenteditor.callback.Status.SAVE_CORRUPTED)
+                && StringUtils.isBlank(callback.getUrl())) {
+            throw new NuxeoException("Callback to save has no file url", HttpServletResponse.SC_BAD_REQUEST);
+        }
+    }
+
     @GET
     @Path("download/{id}")
     @Produces(MediaType.APPLICATION_JSON)
-    public Object getDownload(final @PathParam("id") String id, final @Context HttpServletRequest request,
+    public Object getDownload(final @PathParam("id") String id,
+                              final @QueryParam(LinkTokenService.PARAMETER) String linkToken,
+                              final @Context HttpServletRequest request,
                               final @Context HttpServletResponse response) throws IOException {
+        LinkToken link;
+        try {
+            link = linkTokenService.verifyToken(linkToken, Operation.DOWNLOAD, id);
+        } catch (SecurityException e) {
+            logger.warn("Download of document {} refused: {}", id, e.getMessage());
+            return Response.status(Status.UNAUTHORIZED).build();
+        }
+
+        if (!isSignedByDocumentServer("document " + id)) {
+            return Response.status(Status.UNAUTHORIZED).build();
+        }
+
         boolean isTransactionActive = false;
 
-        try {
+        try (NuxeoLoginContext ignored = loginAs(link.getUserName())) {
             if (!TransactionHelper.isTransactionActive()) {
                 isTransactionActive = TransactionHelper.startTransaction();
             }
 
-            if (settingsManager.isSecurityEnabled()) {
-                String jwtHeader = settingsManager.getSecurityHeader();
-                List<String> values = getContext().getHttpHeaders().getRequestHeader(jwtHeader);
-                String header = values == null || values.isEmpty() ? null : values.get(0);
-                String authorizationPrefix = settingsManager.getSecurityPrefix();
-                String token = (header != null && header.startsWith(authorizationPrefix))
-                        ? header.substring(authorizationPrefix.length()) : header;
-
-                if (token == null || token.isEmpty()) {
-                    throw new DocumentSecurityException("Expected JWT");
-                }
-
-                try {
-                    jwtManager.verify(token, JwtOperation.DOWNLOAD);
-                } catch (Exception e) {
-                    logger.warn("JWT verification failed while downloading document {}: {}", id, e.toString());
-                    throw new DocumentSecurityException("JWT verification failed");
-                }
-            }
-
             IdRef docRef = new IdRef(id);
-            CoreSession session = getContext().getCoreSession();
+            CoreSession session = CoreInstance.getCoreSession(null);
 
             if (!session.exists(docRef)) {
-                NuxeoPrincipal principal = NuxeoPrincipal.getCurrent();
-                if (principal != null && principal.isAnonymous()) {
-                    throw new DocumentSecurityException("Authentication is needed for downloading the blob");
-                }
-
                 return Response.status(HttpServletResponse.SC_NOT_FOUND).build();
             }
 
             DocumentModel model = session.getDocument(docRef);
             Blob blob = getBlob(model, "file:content");
 
+            if (blob == null) {
+                return Response.status(HttpServletResponse.SC_NOT_FOUND).build();
+            }
+
+            if (!isKnownFormat(blob.getFilename())) {
+                return Response.status(Status.FORBIDDEN).build();
+            }
+
+            // The link is open and served from the Nuxeo origin: a browser following it must never render the file
+            // (an html or svg file would run its scripts with the session of whoever opens the link), whatever
+            // "inline" parameter is added to it
+            response.setHeader("X-Content-Type-Options", "nosniff");
+            response.setHeader("Content-Security-Policy", "sandbox");
+
             DownloadService.DownloadContext context = DownloadService.DownloadContext.builder(request, response)
                     .doc(model)
                     .xpath("file:content")
                     .filename(blob.getFilename())
                     .reason("download")
+                    .inline(false)
                     .build();
 
             DownloadService downloadService = Framework.getService(DownloadService.class);
             downloadService.downloadBlob(context);
 
             return Response.ok().build();
+        } catch (SecurityException e) {
+            logger.warn("Download of document {} refused: {}", id, e.getMessage());
+            return Response.status(Status.UNAUTHORIZED).build();
         } catch (NuxeoException e) {
             if (isTransactionActive) {
                 TransactionHelper.setTransactionRollbackOnly();
@@ -350,27 +395,17 @@ public class OnlyofficeObject extends DefaultObject {
     @GET
     @Path("test-txt")
     @Produces(MediaType.APPLICATION_JSON)
-    public Object getTestFile() throws UnsupportedEncodingException {
-        checkAdministrator();
+    public Object getTestFile(final @QueryParam(LinkTokenService.PARAMETER) String linkToken)
+            throws UnsupportedEncodingException {
+        try {
+            linkTokenService.verifyToken(linkToken, Operation.TEST_FILE, null);
+        } catch (SecurityException e) {
+            logger.warn("Download of the test file refused: {}", e.getMessage());
+            return Response.status(Status.UNAUTHORIZED).build();
+        }
 
-        if (settingsManager.isSecurityEnabled()) {
-            String jwtHeader = settingsManager.getSecurityHeader();
-            List<String> values = getContext().getHttpHeaders().getRequestHeader(jwtHeader);
-            String header = values == null || values.isEmpty() ? null : values.get(0);
-            String authorizationPrefix = settingsManager.getSecurityPrefix();
-            String token = (header != null && header.startsWith(authorizationPrefix))
-                    ? header.substring(authorizationPrefix.length()) : header;
-
-            if (token == null || token.isEmpty()) {
-                return Response.status(Status.UNAUTHORIZED).build();
-            }
-
-            try {
-                jwtManager.verify(token, JwtOperation.DOWNLOAD);
-            } catch (Exception e) {
-                logger.warn("JWT verification failed while downloading test file: {}", e.toString());
-                return Response.status(Status.UNAUTHORIZED).build();
-            }
+        if (!isSignedByDocumentServer("the test file")) {
+            return Response.status(Status.UNAUTHORIZED).build();
         }
 
         String message = "Test file for conversion";
@@ -382,11 +417,66 @@ public class OnlyofficeObject extends DefaultObject {
                 .entity(message).build();
     }
 
+    // The links handed to Document Server are not authenticated by Nuxeo (see link-token-service.xml): the work is
+    // done as the user the link was issued to, with the permissions that user has now
+    private static NuxeoLoginContext loginAs(final String userName) {
+        // the request has no principal yet, and the user directory is readable only by an authenticated one
+        NuxeoPrincipal principal = Framework.doPrivileged(
+                () -> Framework.getService(UserManager.class).getPrincipal(userName));
+        if (principal == null) {
+            throw new SecurityException("Link token issued to an unknown user");
+        }
+
+        NuxeoLoginContext loginContext = NuxeoLoginContext.create(principal);
+        loginContext.login();
+        return loginContext;
+    }
+
+    private boolean isSignedByDocumentServer(final String target) {
+        if (!settingsManager.isSecurityEnabled()) {
+            return true;
+        }
+
+        String jwtHeader = settingsManager.getSecurityHeader();
+        List<String> values = getContext().getHttpHeaders().getRequestHeader(jwtHeader);
+        String header = values == null || values.isEmpty() ? null : values.get(0);
+        String authorizationPrefix = settingsManager.getSecurityPrefix();
+        String token = (header != null && header.startsWith(authorizationPrefix))
+                ? header.substring(authorizationPrefix.length()) : header;
+
+        if (token == null || token.isEmpty()) {
+            logger.warn("Download of {} refused: no JWT", target);
+            return false;
+        }
+
+        try {
+            jwtManager.verify(token, JwtOperation.DOWNLOAD);
+            return true;
+        } catch (Exception e) {
+            logger.warn("Download of {} refused, JWT verification failed: {}", target, e.toString());
+            return false;
+        }
+    }
+
     private void checkAdministrator() {
         NuxeoPrincipal currentUser = getContext().getCoreSession().getPrincipal();
         if (!currentUser.isAdministrator()) {
             throw new WebSecurityException("You don't have the permission to ONLYOFFICE settings!");
         }
+    }
+
+    private boolean isKnownFormat(final String fileName) {
+        String extension = documentManager.getExtension(fileName);
+        if (extension == null) {
+            return false;
+        }
+
+        for (Format format : documentManager.getFormats()) {
+            if (extension.equals(format.getName())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private Blob getBlob(final DocumentModel model, final String xpath) {

@@ -21,9 +21,6 @@ package org.onlyoffice.utils;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 
-import java.nio.charset.StandardCharsets;
-import java.util.Base64;
-
 import jakarta.inject.Inject;
 
 import org.junit.Test;
@@ -42,7 +39,6 @@ import org.onlyoffice.test.TestHelper;
 @RunWith(FeaturesRunner.class)
 @Features(OnlyofficeFeature.class)
 public class TestUtils {
-
     @Inject
     private Utils utils;
 
@@ -52,25 +48,19 @@ public class TestUtils {
     @Inject
     private RepositoryService repositoryService;
 
-    private static String encode(final String value) {
-        return Base64.getEncoder().encodeToString(value.getBytes(StandardCharsets.UTF_8));
+
+    @Test
+    public void getUserChangeTokenTakesUserPartOfChangeToken() {
+        assertEquals("1", utils.getUserChangeToken("3-1"));
     }
 
     @Test
-    public void getChangeTokenExtractsTokenFromDocumentKey() {
-        assertEquals("1-0", utils.getChangeToken(encode("0b6e2c4a-uuid__1-0")));
+    public void getUserChangeTokenKeepsTokenWithoutSystemPart() {
+        assertEquals("1", utils.getUserChangeToken("1"));
+        assertEquals("1700000000000", utils.getUserChangeToken("1700000000000"));
+        assertNull(utils.getUserChangeToken(null));
     }
 
-    @Test
-    public void getChangeTokenReturnsNullForKeyWithoutSeparator() {
-        assertNull(utils.getChangeToken(encode("no-separator")));
-    }
-
-    @Test
-    public void getChangeTokenReturnsNullForInvalidInput() {
-        assertNull(utils.getChangeToken("%%% not base64 %%%"));
-        assertNull(utils.getChangeToken(null));
-    }
 
     @Test
     public void resolveReferenceByIdAndPath() {

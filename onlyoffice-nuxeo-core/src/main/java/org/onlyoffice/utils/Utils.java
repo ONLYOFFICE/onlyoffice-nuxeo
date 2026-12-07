@@ -18,12 +18,14 @@
 
 package org.onlyoffice.utils;
 
+import org.nuxeo.ecm.core.api.DocumentModel;
 import org.nuxeo.ecm.core.api.DocumentRef;
 import org.nuxeo.ecm.core.model.Document;
 import org.nuxeo.ecm.core.model.Session;
 
 public interface Utils {
-    String getChangeToken(String key);
+    String getUserChangeToken(String changeToken);
+    String getDocumentKey(DocumentModel model, boolean embedded);
     Document resolveReference(Session session, DocumentRef docRef);
     String getMimeType(String extension);
 }

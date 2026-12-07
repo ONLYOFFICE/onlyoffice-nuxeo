@@ -1,4 +1,4 @@
-﻿{
+{
     "app.title.admin.onlyoffice-settings": "إعدادات ONLYOFFICE",
     "label.onlyoffice.settings": "إعدادات ONLYOFFICE",
     "label.onlyoffice.settings.server": "إعدادات الخادم",
@@ -10,7 +10,8 @@
     "label.onlyoffice.settings.server.nuxeo-inner-url": "عنوان الخادم للطلبات الداخلية من ONLYOFFICE Docs",
     "label.onlyoffice.settings.success": "تم حفظ الإعدادات بنجاح",
     "label.onlyoffice.settings.error": "حدث خطأ أثناء حفظ الإعدادات",
-    "label.onlyoffice.settings.validation.jwterror": "خطأ في التفويض",
+    "label.onlyoffice.settings.load-error": "تعذر تحميل الإعدادات",
+    "label.onlyoffice.settings.validation.url": "يجب أن تبدأ العناوين بـ http:// أو https://",
     "label.onlyoffice.edit": "تحرير باستخدام ONLYOFFICE",
     "label.onlyoffice.view": "عرض باستخدام ONLYOFFICE",
     "label.onlyoffice.create": "إنشاء باستخدام ONLYOFFICE",
@@ -41,6 +42,8 @@
     "onlyoffice.service.convert.error.token": "رمز مميز غير صالح",
     "onlyoffice.service.convert.error.connection": "خطأ في الاتصال",
     "onlyoffice.service.convert.error.download_result": "خطأ في تنزيل ملف النتيجة.",
+    "onlyoffice.service.convert.error.ooxml_output_type": "خطأ أثناء تحديد تنسيق ملف الإخراج تلقائيًا",
+    "onlyoffice.service.convert.error.size_limit_exceeded": "الملف كبير جدًا بحيث لا يمكن تحويله",
 
     "onlyoffice.service.command.check.error-prefix": "حدث خطأ عند محاولة التحقق من خدمة الأوامر ($).",
     "onlyoffice.service.command.error.no": "لا توجد أخطاء",

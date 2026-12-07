@@ -10,7 +10,8 @@
     "label.onlyoffice.settings.server.nuxeo-inner-url": "Server address for internal requests from ONLYOFFICE Docs",
     "label.onlyoffice.settings.success": "Settings were successfully saved",
     "label.onlyoffice.settings.error": "An error occurred while saving the settings",
-    "label.onlyoffice.settings.validation.jwterror": "Authorization error",
+    "label.onlyoffice.settings.load-error": "The settings cannot be loaded",
+    "label.onlyoffice.settings.validation.url": "Addresses must start with http:// or https://",
     "label.onlyoffice.edit": "Edit in ONLYOFFICE",
     "label.onlyoffice.view": "View in ONLYOFFICE",
     "label.onlyoffice.create": "Create with ONLYOFFICE",
@@ -41,6 +42,8 @@
     "onlyoffice.service.convert.error.token": "Invalid token",
     "onlyoffice.service.convert.error.connection": "Connection error",
     "onlyoffice.service.convert.error.download_result": "Download result file error",
+    "onlyoffice.service.convert.error.ooxml_output_type": "Error while determining the output file format automatically",
+    "onlyoffice.service.convert.error.size_limit_exceeded": "The file is too large to be converted",
 
     "onlyoffice.service.command.check.error-prefix": "Error when trying to check CommandService ($).",
     "onlyoffice.service.command.error.no": "No errors",

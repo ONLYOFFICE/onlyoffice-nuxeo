@@ -20,41 +20,42 @@ package org.onlyoffice.sdk.manager.document;
 
 import com.onlyoffice.manager.document.DefaultDocumentManager;
 import com.onlyoffice.manager.settings.SettingsManager;
+import org.nuxeo.ecm.core.api.Blob;
+import org.nuxeo.ecm.core.api.CoreInstance;
 import org.nuxeo.ecm.core.api.CoreSession;
 import org.nuxeo.ecm.core.api.DocumentModel;
 import org.nuxeo.ecm.core.api.IdRef;
 import org.nuxeo.ecm.core.api.blobholder.BlobHolder;
 import org.nuxeo.ecm.webengine.WebEngine;
+import org.nuxeo.ecm.webengine.model.WebContext;
 import org.nuxeo.runtime.api.Framework;
-
-import java.io.UnsupportedEncodingException;
-import java.util.Base64;
+import org.onlyoffice.utils.Utils;
 
 public class DocumentManagerImpl extends DefaultDocumentManager {
+    private final Utils utils;
+
     public DocumentManagerImpl() {
         super(Framework.getService(SettingsManager.class));
+
+        this.utils = Framework.getService(Utils.class);
+    }
+
+    // ONLYOFFICE.Convert may run outside a web request, in an automation chain of a listener or a workflow
+    private static CoreSession getSession() {
+        WebContext ctx = WebEngine.getActiveContext();
+        return ctx != null ? ctx.getCoreSession() : CoreInstance.getCoreSession(null);
     }
 
     @Override
     public String getDocumentKey(final String fileId, final boolean embedded) {
-        CoreSession session = WebEngine.getActiveContext().getCoreSession();
-
-        DocumentModel model = session.getDocument(new IdRef(fileId));
-        try {
-
-            String key = model.getId() + "__" + model.getChangeToken();
-            key = embedded ? key + "_embedded" : key;
-            return Base64.getEncoder().encodeToString(key.getBytes("UTF-8"));
-        } catch (UnsupportedEncodingException e) {
-            throw new RuntimeException(e);
-        }
+        return utils.getDocumentKey(getSession().getDocument(new IdRef(fileId)), embedded);
     }
 
     @Override
     public String getDocumentName(final String fileId) {
-        CoreSession session = WebEngine.getActiveContext().getCoreSession();
-
-        DocumentModel model = session.getDocument(new IdRef(fileId));
-        return model.getAdapter(BlobHolder.class).getBlob().getFilename();
+        DocumentModel model = getSession().getDocument(new IdRef(fileId));
+        BlobHolder holder = model.getAdapter(BlobHolder.class);
+        Blob blob = holder != null ? holder.getBlob() : null;
+        return blob != null ? blob.getFilename() : null;
     }
 }

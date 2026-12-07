@@ -10,7 +10,8 @@
     "label.onlyoffice.settings.server.nuxeo-inner-url": "用于ONLYOFFICE Docs内部请求的服务器的地址",
     "label.onlyoffice.settings.success": "成功保存设置",
     "label.onlyoffice.settings.error": "保存设置时出错",
-    "label.onlyoffice.settings.validation.jwterror": "鉴权失败",
+    "label.onlyoffice.settings.load-error": "无法加载设置",
+    "label.onlyoffice.settings.validation.url": "地址必须以 http:// 或 https:// 开头",
     "label.onlyoffice.edit": "在 ONLYOFFICE 中编辑",
     "label.onlyoffice.view": "在 ONLYOFFICE 中查看",
     "label.onlyoffice.create": "通过 ONLYOFFICE 创建",
@@ -41,6 +42,8 @@
     "onlyoffice.service.convert.error.token": "无效令牌",
     "onlyoffice.service.convert.error.connection": "连接错误",
     "onlyoffice.service.convert.error.download_result": "下载结果文件错误",
+    "onlyoffice.service.convert.error.ooxml_output_type": "自动确定输出文件格式时出错",
+    "onlyoffice.service.convert.error.size_limit_exceeded": "文件过大，无法转换",
 
     "onlyoffice.service.command.check.error-prefix": "尝试检查 CommandService ($) 时出错",
     "onlyoffice.service.command.error.no": "无错误",

@@ -21,10 +21,9 @@ package org.onlyoffice.sdk.manager.url;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
-import java.util.concurrent.atomic.AtomicReference;
-
 import jakarta.inject.Inject;
 
+import com.onlyoffice.manager.document.DocumentManager;
 import com.onlyoffice.manager.url.UrlManager;
 import com.onlyoffice.model.settings.SettingsConstants;
 import org.junit.After;
@@ -33,13 +32,19 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.nuxeo.ecm.core.api.CoreSession;
 import org.nuxeo.ecm.core.api.DocumentModel;
+import org.nuxeo.ecm.core.api.DocumentRef;
+import org.nuxeo.ecm.core.api.VersioningOption;
 import org.nuxeo.ecm.platform.web.common.vh.VirtualHostHelper;
 import org.nuxeo.ecm.tokenauth.service.TokenAuthenticationService;
+import org.nuxeo.runtime.api.login.NuxeoLoginContext;
 import org.nuxeo.runtime.test.runner.Features;
-import org.nuxeo.runtime.transaction.TransactionHelper;
 import org.nuxeo.runtime.test.runner.FeaturesRunner;
+import org.onlyoffice.service.LinkTokenService;
+import org.onlyoffice.service.LinkTokenService.LinkToken;
+import org.onlyoffice.service.LinkTokenService.Operation;
 import org.onlyoffice.test.ActiveWebContext;
 import org.onlyoffice.test.OnlyofficeFeature;
+import org.onlyoffice.test.TestHelper;
 import org.onlyoffice.test.TestHelper.FrameworkProperties;
 
 @RunWith(FeaturesRunner.class)
@@ -47,7 +52,8 @@ import org.onlyoffice.test.TestHelper.FrameworkProperties;
 public class TestUrlManager {
     private static final String PRODUCT_INNER_URL_PROPERTY = "onlyoffice." + SettingsConstants.PRODUCT_INNER_URL;
     private static final String INNER_URL = "http://nuxeo-internal:8080";
-    private static final long OTHER_REQUEST_TIMEOUT_MS = 10000;
+    private static final String NUXEO_URL_PROPERTY = "nuxeo.url";
+    private static final String NUXEO_URL = "https://nuxeo.example.com/nuxeo";
 
     @Inject
     private UrlManager urlManager;
@@ -58,13 +64,19 @@ public class TestUrlManager {
     @Inject
     private TokenAuthenticationService tokenAuthenticationService;
 
+    @Inject
+    private LinkTokenService linkTokenService;
+
+    @Inject
+    private DocumentManager documentManager;
+
     private FrameworkProperties properties;
     private ActiveWebContext webContext;
     private DocumentModel model;
 
     @Before
     public void setUp() {
-        properties = new FrameworkProperties().set(PRODUCT_INNER_URL_PROPERTY, null);
+        properties = new FrameworkProperties().set(PRODUCT_INNER_URL_PROPERTY, null).set(NUXEO_URL_PROPERTY, null);
 
         DocumentModel folder = session.createDocument(session.createDocumentModel("/", "folder", "Folder"));
         model = session.createDocumentModel(folder.getPathAsString(), "doc", "File");
@@ -89,39 +101,85 @@ public class TestUrlManager {
     }
 
     @Test
-    public void fileUrlPointsToDownloadEndpointWithUserToken() {
+    public void fileUrlPointsToDownloadEndpointWithDownloadToken() {
         String url = urlManager.getFileUrl(model.getId());
 
         assertTrue(url, url.startsWith(baseUrl(ActiveWebContext.SERVER_URL)
                 + "/api/v1/onlyoffice/download/" + model.getId() + "?token="));
-        assertEquals(session.getPrincipal().getName(), tokenAuthenticationService.getUserName(tokenOf(url)));
+        LinkToken link = linkTokenService.verifyToken(tokenOf(url), Operation.DOWNLOAD, model.getId());
+        assertEquals(session.getPrincipal().getName(), link.getUserName());
     }
 
     @Test
-    public void callbackUrlPointsToCallbackEndpointWithUserToken() {
+    public void callbackUrlPointsToCallbackEndpointWithCallbackTokenOfTheEditingSession() {
         String url = urlManager.getCallbackUrl(model.getId());
 
         assertTrue(url, url.startsWith(baseUrl(ActiveWebContext.SERVER_URL)
                 + "/api/v1/onlyoffice/callback/" + model.getId() + "?token="));
-        assertEquals(session.getPrincipal().getName(), tokenAuthenticationService.getUserName(tokenOf(url)));
+        LinkToken link = linkTokenService.verifyToken(tokenOf(url), Operation.CALLBACK, model.getId());
+        assertEquals(session.getPrincipal().getName(), link.getUserName());
+        assertEquals(documentManager.getDocumentKey(model.getId(), false), link.getDocumentKey());
     }
 
     /**
-     * BUG: the token was acquired in the transaction of the current request, so Document Server, which calls Nuxeo
-     * back while that request is still running (e.g. the settings validation), got a 401 for a new token.
+     * The live document of a version can be deleted: the version then has no path to go back to.
      */
     @Test
-    public void tokenIsUsableBeforeCurrentTransactionCommits() throws Exception {
-        String token = tokenOf(urlManager.getTestConvertUrl(null));
+    public void gobackUrlOfVersionWhoseDocumentWasDeletedIsHome() {
+        DocumentRef version = session.checkIn(model.getRef(), VersioningOption.MINOR, null);
+        String versionId = session.getDocument(version).getId();
+        session.removeDocument(model.getRef());
+        session.save();
 
-        // what Document Server sees: another request, in another thread and transaction
-        AtomicReference<String> userName = new AtomicReference<>();
-        Thread documentServerRequest = new Thread(() -> userName.set(
-                TransactionHelper.runInTransaction(() -> tokenAuthenticationService.getUserName(token))));
-        documentServerRequest.start();
-        documentServerRequest.join(OTHER_REQUEST_TIMEOUT_MS);
+        assertEquals(baseUrl(ActiveWebContext.SERVER_URL) + "/ui/", urlManager.getGobackUrl(versionId));
+    }
 
-        assertEquals(session.getPrincipal().getName(), userName.get());
+    /**
+     * ONLYOFFICE.Convert may run in an automation chain of a listener or a workflow, outside any web request: the
+     * address of Nuxeo then comes from the settings, as Nuxeo does for its own links outside a request.
+     */
+    @Test
+    public void fileUrlOutsideAWebRequestUsesTheConfiguredAddressOfNuxeo() throws Exception {
+        webContext.close();
+        try {
+            properties.set(NUXEO_URL_PROPERTY, NUXEO_URL);
+            String url;
+            try (NuxeoLoginContext ignored = TestHelper.loginAs(session)) {
+                url = urlManager.getFileUrl(model.getId());
+            }
+            assertTrue(url, url.startsWith(NUXEO_URL + "/api/v1/onlyoffice/download/" + model.getId() + "?token="));
+            LinkToken link = linkTokenService.verifyToken(tokenOf(url), Operation.DOWNLOAD, model.getId());
+            assertEquals(session.getPrincipal().getName(), link.getUserName());
+
+            properties.set(PRODUCT_INNER_URL_PROPERTY, INNER_URL);
+            try (NuxeoLoginContext ignored = TestHelper.loginAs(session)) {
+                url = urlManager.getFileUrl(model.getId());
+            }
+            assertTrue(url, url.startsWith(INNER_URL + "/nuxeo/api/v1/onlyoffice/download/"));
+        } finally {
+            webContext = ActiveWebContext.activate(session);
+        }
+    }
+
+    @Test
+    public void testFileUrlHasTestFileToken() {
+        String url = urlManager.getTestConvertUrl(null);
+
+        LinkToken link = linkTokenService.verifyToken(tokenOf(url), Operation.TEST_FILE, null);
+        assertEquals(session.getPrincipal().getName(), link.getUserName());
+    }
+
+    /**
+     * BUG: the links carried a Nuxeo authentication token of the user, which never expires and opens the whole REST
+     * API, and ended up in the database and the logs of Document Server.
+     */
+    @Test
+    public void noNuxeoAuthenticationTokenIsHandedOut() {
+        urlManager.getFileUrl(model.getId());
+        urlManager.getCallbackUrl(model.getId());
+        urlManager.getTestConvertUrl(null);
+
+        assertTrue(tokenAuthenticationService.getTokenBindings(session.getPrincipal().getName()).isEmpty());
     }
 
     @Test

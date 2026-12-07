@@ -10,7 +10,8 @@
   "label.onlyoffice.settings.server.nuxeo-inner-url": "Adress för interna serverförfrågningar från ONLYOFFICE Docs",
   "label.onlyoffice.settings.success": "Inställningarna har sparats",
   "label.onlyoffice.settings.error": "Ett fel uppstod när inställningarna skulle sparas",
-  "label.onlyoffice.settings.validation.jwterror": "Autentiseringsfel",
+  "label.onlyoffice.settings.load-error": "Inställningarna kan inte läsas in",
+  "label.onlyoffice.settings.validation.url": "Adresserna måste börja med http:// eller https://",
   "label.onlyoffice.edit": "Redigera i ONLYOFFICE",
   "label.onlyoffice.view": "Visa i ONLYOFFICE",
   "label.onlyoffice.create": "Skapa med ONLYOFFICE",
@@ -41,6 +42,8 @@
   "onlyoffice.service.convert.error.token": "Ogiltig token",
   "onlyoffice.service.convert.error.connection": "Anslutningsfel",
   "onlyoffice.service.convert.error.download_result": "Fel vid nedladdning av resultatfil",
+  "onlyoffice.service.convert.error.ooxml_output_type": "Fel vid automatisk bestämning av utdatafilens format",
+  "onlyoffice.service.convert.error.size_limit_exceeded": "Filen är för stor för att konverteras",
 
   "onlyoffice.service.command.check.error-prefix": "Fel när CommandService ($) skulle kontrolleras.",
   "onlyoffice.service.command.error.no": "Inga fel.",

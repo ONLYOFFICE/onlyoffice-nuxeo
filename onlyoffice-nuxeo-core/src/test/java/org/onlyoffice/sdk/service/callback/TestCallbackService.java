@@ -20,19 +20,24 @@ package org.onlyoffice.sdk.service.callback;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.io.Serializable;
 import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 
 import jakarta.inject.Inject;
 
@@ -48,15 +53,21 @@ import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.nuxeo.ecm.core.api.Blob;
+import org.nuxeo.ecm.core.api.Blobs;
 import org.nuxeo.ecm.core.api.ConcurrentUpdateException;
 import org.nuxeo.ecm.core.api.CoreSession;
 import org.nuxeo.ecm.core.api.DocumentModel;
+import org.nuxeo.ecm.core.api.DocumentRef;
 import org.nuxeo.ecm.core.api.DocumentSecurityException;
 import org.nuxeo.ecm.core.api.NuxeoException;
+import org.nuxeo.ecm.core.api.VersioningOption;
 import org.nuxeo.ecm.core.api.security.SecurityConstants;
 import org.nuxeo.ecm.core.test.CoreFeature;
+import org.nuxeo.runtime.api.login.NuxeoLoginContext;
 import org.nuxeo.runtime.test.runner.Features;
 import org.nuxeo.runtime.test.runner.FeaturesRunner;
+import org.nuxeo.runtime.transaction.TransactionHelper;
+import org.onlyoffice.service.LockService;
 import org.onlyoffice.test.ActiveWebContext;
 import org.onlyoffice.test.OnlyofficeFeature;
 import org.onlyoffice.test.TestHelper;
@@ -88,6 +99,9 @@ public class TestCallbackService {
 
     @Inject
     private CoreFeature coreFeature;
+
+    @Inject
+    private LockService lockService;
 
     private DocumentServerClient documentServerClient;
     private FieldOverrides overrides;
@@ -132,9 +146,17 @@ public class TestCallbackService {
     }
 
     private void process(final CoreSession userSession, final Callback callback) throws Exception {
-        try (ActiveWebContext ignored = ActiveWebContext.activate(userSession)) {
+        try (NuxeoLoginContext ignored = TestHelper.loginAs(userSession)) {
             callbackService.processCallback(callback, model.getId());
         }
+    }
+
+    private void replaceContent(final String content) {
+        DocumentModel current = session.getDocument(model.getRef());
+        current.setPropertyValue("file:content", (Serializable) Blobs.createBlob(content, MIME_TYPE,
+                StandardCharsets.UTF_8.name(), "report.docx"));
+        session.saveDocument(current);
+        session.save();
     }
 
     private String contentOf(final DocumentModel document) throws IOException {
@@ -197,6 +219,47 @@ public class TestCallbackService {
         assertEquals(MIME_TYPE, blob.getMimeType());
         assertNull(session.getLockInfo(model.getRef()));
         assertFalse("a minor version is created", session.getVersions(model.getRef()).isEmpty());
+    }
+
+    @Test
+    public void failedDownloadOfTheSavedFileKeepsTheEditingLock() throws Exception {
+        CoreSession userSession = coreFeature.getCoreSession(USER);
+        String key = currentKey(userSession);
+        process(userSession, callback(Status.EDITING, key, null));
+        doThrow(new IllegalStateException("Document Server unreachable")).when(documentServerClient)
+                .getFile(eq(FILE_URL), any(OutputStream.class));
+
+        try {
+            process(coreFeature.getCoreSession(CO_EDITOR), callback(Status.SAVE, key, FILE_URL));
+            fail("The failure must be reported for Document Server to retry");
+        } catch (IllegalStateException e) {
+            DocumentModel current = session.getDocument(model.getRef());
+            assertEquals("original", contentOf(current));
+            assertNotNull("the document must stay locked until the save succeeds", current.getLockInfo());
+            assertEquals(USER, current.getLockInfo().getOwner());
+            assertTrue(lockService.isEditingSessionLock(model.getId(), current.getLockInfo()));
+        }
+    }
+
+    @Test
+    public void saveRefusedForGoodReleasesTheEditingLock() throws Exception {
+        CoreSession userSession = coreFeature.getCoreSession(USER);
+        String key = currentKey(userSession);
+        process(userSession, callback(Status.EDITING, key, null));
+
+        DocumentModel concurrent = session.getDocument(model.getRef());
+        concurrent.setPropertyValue("dc:description", "changed outside ONLYOFFICE");
+        concurrent.putContextData(CoreSession.USER_CHANGE, Boolean.TRUE);
+        session.saveDocument(concurrent);
+        session.save();
+
+        try {
+            process(userSession, callback(Status.SAVE, key, FILE_URL));
+            fail("Stale document key must be rejected");
+        } catch (ConcurrentUpdateException e) {
+            assertNull("Document Server does not retry, the editing session is over",
+                    session.getLockInfo(model.getRef()));
+        }
     }
 
     @Test
@@ -280,10 +343,131 @@ public class TestCallbackService {
     }
 
     @Test
+    public void saveRejectsContentReplacedOutsideEditorMeanwhile() throws Exception {
+        CoreSession userSession = coreFeature.getCoreSession(USER);
+        String key = currentKey(userSession);
+
+        // what Blob.AttachOnDocument, WebDAV and others do: a save not marked as a user change
+        DocumentModel concurrent = session.getDocument(model.getRef());
+        concurrent.setPropertyValue("file:content", (Serializable) Blobs.createBlob("replaced outside ONLYOFFICE",
+                MIME_TYPE, StandardCharsets.UTF_8.name(), "report.docx"));
+        session.saveDocument(concurrent);
+        session.save();
+
+        try {
+            process(userSession, callback(Status.SAVE, key, FILE_URL));
+            fail("Content replaced while the document was edited must not be overwritten");
+        } catch (ConcurrentUpdateException e) {
+            assertEquals("replaced outside ONLYOFFICE", contentOf(session.getDocument(model.getRef())));
+        }
+    }
+
+    @Test
+    public void saveRejectsKeyOfOtherContentWithSameChangeToken() throws Exception {
+        CoreSession userSession = coreFeature.getCoreSession(USER);
+        DocumentRef version = session.checkIn(model.getRef(), VersioningOption.MAJOR, null);
+        session.save();
+        replaceContent("replaced");
+        String key = currentKey(userSession);
+
+        // restoring brings back the change token of the version, so the next replacement repeats the token of key
+        session.restoreToVersion(model.getRef(), version);
+        session.save();
+        replaceContent("replaced again");
+
+        try {
+            process(userSession, callback(Status.SAVE, key, FILE_URL));
+            fail("A key of other content must be rejected even with the same change token");
+        } catch (ConcurrentUpdateException e) {
+            assertEquals("replaced again", contentOf(session.getDocument(model.getRef())));
+        }
+    }
+
+    @Test
+    public void saveIsRejectedWhenDocumentIsChangedWhileDownloadingTheFile() throws Exception {
+        // the concurrent change below runs in its own transaction, which must see the document
+        TransactionHelper.commitOrRollbackTransaction();
+        TransactionHelper.startTransaction();
+
+        CoreSession userSession = coreFeature.getCoreSession(USER);
+        String key = currentKey(userSession);
+
+        doAnswer(invocation -> {
+            TransactionHelper.runInNewTransaction(() -> {
+                CoreSession other = coreFeature.getCoreSession(CO_EDITOR);
+                DocumentModel concurrent = other.getDocument(model.getRef());
+                concurrent.setPropertyValue("dc:description", "changed while downloading");
+                concurrent.putContextData(CoreSession.USER_CHANGE, Boolean.TRUE);
+                other.saveDocument(concurrent);
+                other.save();
+            });
+            byte[] bytes = SAVED_CONTENT.getBytes(StandardCharsets.UTF_8);
+            invocation.getArgument(1, OutputStream.class).write(bytes);
+            return bytes.length;
+        }).when(documentServerClient).getFile(eq(FILE_URL), any(OutputStream.class));
+
+        try {
+            process(userSession, callback(Status.SAVE, key, FILE_URL));
+            fail("A change committed while the file was downloaded must not be overwritten");
+        } catch (ConcurrentUpdateException e) {
+            TransactionHelper.setTransactionRollbackOnly();
+        }
+        TransactionHelper.commitOrRollbackTransaction();
+        TransactionHelper.startTransaction();
+
+        DocumentModel saved = session.getDocument(model.getRef());
+        assertEquals("changed while downloading", saved.getPropertyValue("dc:description"));
+        assertEquals("original", contentOf(saved));
+    }
+
+    @Test
+    public void saveAcceptsBackgroundUpdatesMeanwhile() throws Exception {
+        CoreSession userSession = coreFeature.getCoreSession(USER);
+        String key = currentKey(userSession);
+
+        // what listeners such as the thumbnail update do: a save not marked as a user change
+        DocumentModel background = session.getDocument(model.getRef());
+        background.setPropertyValue("dc:description", "updated in background");
+        session.saveDocument(background);
+        session.save();
+
+        process(userSession, callback(Status.SAVE, key, FILE_URL));
+
+        DocumentModel saved = session.getDocument(model.getRef());
+        assertEquals(SAVED_CONTENT, contentOf(saved));
+        assertEquals("updated in background", saved.getPropertyValue("dc:description"));
+    }
+
+    @Test
+    public void saveChangesDocumentKey() throws Exception {
+        CoreSession userSession = coreFeature.getCoreSession(USER);
+        String key = currentKey(userSession);
+
+        process(userSession, callback(Status.SAVE, key, FILE_URL));
+
+        assertNotEquals(key, currentKey(userSession));
+    }
+
+    @Test
+    public void saveRejectsKeyBuiltFromTheDocumentAlone() throws Exception {
+        CoreSession userSession = coreFeature.getCoreSession(USER);
+        // the format of the keys of earlier versions, which anyone knowing the document could build
+        String forged = Base64.getEncoder().encodeToString((model.getId() + "__"
+                + session.getDocument(model.getRef()).getChangeToken()).getBytes(StandardCharsets.UTF_8));
+
+        try {
+            process(userSession, callback(Status.SAVE, forged, FILE_URL));
+            fail("Only a key issued by Nuxeo for the current revision may be saved");
+        } catch (ConcurrentUpdateException e) {
+            assertEquals("original", contentOf(session.getDocument(model.getRef())));
+        }
+    }
+
+    @Test
     public void saveFailsWithConflictWhenDocumentHasNoContent() throws Exception {
         DocumentModel empty = TestHelper.createFile(session, "empty", null, null, null);
 
-        try (ActiveWebContext ignored = ActiveWebContext.activate(session)) {
+        try (NuxeoLoginContext ignored = TestHelper.loginAs(session)) {
             callbackService.processCallback(callback(Status.SAVE, "key", FILE_URL), empty.getId());
             fail("Expected NuxeoException");
         } catch (NuxeoException e) {

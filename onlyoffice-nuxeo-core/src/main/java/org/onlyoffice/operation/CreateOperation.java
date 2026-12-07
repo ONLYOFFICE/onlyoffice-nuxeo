@@ -30,6 +30,7 @@ import org.nuxeo.ecm.core.api.Blob;
 import org.nuxeo.ecm.core.api.Blobs;
 import org.nuxeo.ecm.core.api.CoreSession;
 import org.nuxeo.ecm.core.api.DocumentModel;
+import org.nuxeo.ecm.core.api.NuxeoException;
 import org.nuxeo.ecm.core.api.pathsegment.PathSegmentService;
 import org.nuxeo.runtime.api.Framework;
 import org.onlyoffice.utils.Utils;
@@ -40,6 +41,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.Serializable;
 import java.util.Locale;
+
+import static jakarta.servlet.http.HttpServletResponse.SC_BAD_REQUEST;
 
 @Operation(
         id = CreateOperation.ID,
@@ -71,13 +74,23 @@ public class CreateOperation {
         Utils utils = Framework.getService(Utils.class);
         DocumentManager documentManager = Framework.getService(DocumentManager.class);
 
+        if (title == null || title.isBlank()) {
+            throw new NuxeoException("Document title is empty", SC_BAD_REQUEST);
+        }
+
         Locale locale = Locale.ENGLISH;
 
         if (language != null && !language.isEmpty()) {
             locale = Locale.forLanguageTag(language);
         }
 
-        DocumentType documentType = DocumentType.valueOf(type.toUpperCase(Locale.ROOT));
+        DocumentType documentType;
+        try {
+            documentType = DocumentType.valueOf(type.toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException e) {
+            // a NuxeoException keeps its status in the REST answer, anything else is turned into a 500 by Nuxeo
+            throw new NuxeoException("Document type is not supported: " + type, SC_BAD_REQUEST);
+        }
         String extension = documentManager.getDefaultExtension(documentType);
 
         try (InputStream inputStream = documentManager.getNewBlankFile(extension, locale)) {
@@ -87,7 +100,12 @@ public class CreateOperation {
             newDoc.setPropertyValue("dc:title", title);
 
             Blob blob = Blobs.createBlob(inputStream);
-            blob.setFilename(FileUtils.getSafeFilename(title) + "." + extension);
+            String fileName = FileUtils.getSafeFilename(title);
+            // a title typed with the extension of its type ("report.docx") must not become "report.docx.docx"
+            if (!fileName.toLowerCase(Locale.ROOT).endsWith("." + extension)) {
+                fileName = fileName + "." + extension;
+            }
+            blob.setFilename(fileName);
             blob.setMimeType(utils.getMimeType(extension));
 
             newDoc.setPropertyValue("file:content", (Serializable) blob);

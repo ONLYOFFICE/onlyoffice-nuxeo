@@ -10,7 +10,8 @@
     "label.onlyoffice.settings.server.nuxeo-inner-url": "Serveradresse für interne Anforderungen vom ONLYOFFICE Docs",
     "label.onlyoffice.settings.success": "Einstellungen wurden erfolgreich gespeichert",
     "label.onlyoffice.settings.error": "Beim Speichern der Einstellungen ist ein Fehler aufgetreten",
-    "label.onlyoffice.settings.validation.jwterror": "Autorisierungsfehler",
+    "label.onlyoffice.settings.load-error": "Die Einstellungen können nicht geladen werden",
+    "label.onlyoffice.settings.validation.url": "Adressen müssen mit http:// oder https:// beginnen",
     "label.onlyoffice.edit": "Mit ONLYOFFICE bearbeiten",
     "label.onlyoffice.view": "Ansicht in ONLYOFFICE",
     "label.onlyoffice.create": "In ONLYOFFICE erstellen",
@@ -41,6 +42,8 @@
     "onlyoffice.service.convert.error.token": "Ungültiges Token",
     "onlyoffice.service.convert.error.connection": "Verbindungsfehler",
     "onlyoffice.service.convert.error.download_result": "Fehler beim Herunterladen der Ergebnisdatei",
+    "onlyoffice.service.convert.error.ooxml_output_type": "Fehler beim automatischen Bestimmen des Ausgabedateiformats",
+    "onlyoffice.service.convert.error.size_limit_exceeded": "Die Datei ist zu groß für die Konvertierung",
 
     "onlyoffice.service.command.check.error-prefix": "Fehler beim Versuch, CommandService ($) zu überprüfen.",
     "onlyoffice.service.command.error.no": "Keine Fehler",

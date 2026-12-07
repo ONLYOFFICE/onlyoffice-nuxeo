@@ -26,6 +26,8 @@ import com.onlyoffice.service.documenteditor.callback.DefaultCallbackService;
 import org.nuxeo.ecm.automation.core.util.DocumentHelper;
 import org.nuxeo.ecm.core.api.Blob;
 import org.nuxeo.ecm.core.api.Blobs;
+import org.nuxeo.ecm.core.api.ConcurrentUpdateException;
+import org.nuxeo.ecm.core.api.CoreInstance;
 import org.nuxeo.ecm.core.api.CoreSession;
 import org.nuxeo.ecm.core.api.DocumentModel;
 import org.nuxeo.ecm.core.api.IdRef;
@@ -40,9 +42,8 @@ import org.nuxeo.ecm.core.event.impl.DocumentEventContext;
 import org.nuxeo.ecm.core.model.Document;
 import org.nuxeo.ecm.core.model.Session;
 import org.nuxeo.ecm.core.repository.RepositoryService;
+import org.nuxeo.ecm.core.security.LockSecurityPolicy;
 import org.nuxeo.ecm.core.schema.FacetNames;
-import org.nuxeo.ecm.webengine.WebEngine;
-import org.nuxeo.ecm.webengine.model.WebContext;
 import org.nuxeo.runtime.api.Framework;
 import org.onlyoffice.service.LockService;
 import org.onlyoffice.utils.Utils;
@@ -58,7 +59,9 @@ import java.nio.file.Files;
 import java.util.HashMap;
 import java.util.Map;
 
+import static jakarta.servlet.http.HttpServletResponse.SC_BAD_REQUEST;
 import static jakarta.servlet.http.HttpServletResponse.SC_CONFLICT;
+import static jakarta.servlet.http.HttpServletResponse.SC_INTERNAL_SERVER_ERROR;
 
 public class CallbackServiceImpl extends DefaultCallbackService {
     private static final Logger logger = LoggerFactory.getLogger(CallbackServiceImpl.class);
@@ -78,10 +81,15 @@ public class CallbackServiceImpl extends DefaultCallbackService {
         this.lockService = Framework.getService(LockService.class);
     }
 
+    // The callback is not authenticated by Nuxeo but by its link token: the endpoint logs in as the user the link was
+    // issued to
+    private static CoreSession getSession() {
+        return CoreInstance.getCoreSession(null);
+    }
+
     @Override
     public void handlerEditing(final Callback callback, final String fileId) throws Exception {
-        WebContext ctx = WebEngine.getActiveContext();
-        CoreSession session = ctx.getCoreSession();
+        CoreSession session = getSession();
 
         DocumentModel model = session.getDocument(new IdRef(fileId));
 
@@ -95,32 +103,55 @@ public class CallbackServiceImpl extends DefaultCallbackService {
     @Override
     public void handlerSave(final Callback callback, final String fileId) throws Exception {
         logger.info("Document Updated, changing content");
-        WebContext ctx = WebEngine.getActiveContext();
-        CoreSession session = ctx.getCoreSession();
+        CoreSession session = getSession();
 
         DocumentModel model = session.getDocument(new IdRef(fileId));
 
-        this.removeLock(session, model);
+        // The lock is released only once the file is saved: Document Server retries a save that failed for a
+        // transient reason, and the document must stay locked meanwhile. A save refused for good (4xx) is not
+        // retried, so the editing session is over and its lock goes.
+        try {
+            updateDocument(session, model, callback.getKey(), callback.getUrl());
+        } catch (NuxeoException e) {
+            if (isClientError(e)) {
+                try {
+                    removeLock(session, session.getDocument(model.getRef()));
+                } catch (Exception unlockFailure) {
+                    e.addSuppressed(unlockFailure);
+                }
+            }
+            throw e;
+        }
 
-        updateDocument(session, model, callback.getKey(), callback.getUrl());
+        removeLock(session, session.getDocument(model.getRef()));
+    }
+
+    private static boolean isClientError(final NuxeoException e) {
+        return e.getStatusCode() >= SC_BAD_REQUEST && e.getStatusCode() < SC_INTERNAL_SERVER_ERROR;
     }
 
     @Override
     public void handlerClosed(final Callback callback, final String fileId) throws Exception {
         logger.info("No document updates, unlocking node");
-        WebContext ctx = WebEngine.getActiveContext();
-        CoreSession session = ctx.getCoreSession();
+        CoreSession session = getSession();
 
         DocumentModel model = session.getDocument(new IdRef(fileId));
 
         this.removeLock(session, model);
     }
 
-    private void updateDocument(final CoreSession session, final DocumentModel model, final String changeToken,
+    private void updateDocument(final CoreSession session, final DocumentModel model, final String key,
                                 final String url) throws Exception {
         Blob original = getBlob(model, "file:content");
         if (original == null) {
             throw new NuxeoException("Document has no content to update: " + model.getRef(), SC_CONFLICT);
+        }
+
+        // the key is built from the user change token and the file: another one means that the document was changed
+        // since the editing session started
+        if (!utils.getDocumentKey(model, false).equals(key)) {
+            throw new ConcurrentUpdateException("Document changed since the editing session started")
+                    .addInfo(model.getId());
         }
 
         File tempFile = File.createTempFile("onlyoffice", null);
@@ -139,10 +170,11 @@ public class CallbackServiceImpl extends DefaultCallbackService {
                 model.putContextData(VersioningService.VERSIONING_OPTION, vo);
             }
 
-            model.putContextData(CoreSession.CHANGE_TOKEN, utils.getChangeToken(changeToken));
+            // without it the save is a system change: the user change token, and so the document key, stays the same
+            // and the next editing session would reopen the previous one
+            model.putContextData(CoreSession.USER_CHANGE, Boolean.TRUE);
 
-            session.saveDocument(model);
-            session.save();
+            saveDocument(session, model);
         } finally {
             try {
                 Files.deleteIfExists(tempFile.toPath());
@@ -150,6 +182,25 @@ public class CallbackServiceImpl extends DefaultCallbackService {
                 logger.warn("Could not delete temporary file {}: {}", tempFile, e.toString());
                 tempFile.deleteOnExit();
             }
+        }
+    }
+
+    // The editing session holds the lock in the name of the user who opened it first; any co-editor may save
+    private void saveDocument(final CoreSession session, final DocumentModel model) {
+        Lock lock = session.getLockInfo(model.getRef());
+        if (lock == null || !lockService.isEditingSessionLock(model.getId(), lock)) {
+            session.saveDocument(model);
+            session.save();
+            return;
+        }
+
+        boolean ignoreLockPolicy = LockSecurityPolicy.isIgnorePolicy();
+        LockSecurityPolicy.setIgnorePolicy(true);
+        try {
+            session.saveDocument(model);
+            session.save();
+        } finally {
+            LockSecurityPolicy.setIgnorePolicy(ignoreLockPolicy);
         }
     }
 

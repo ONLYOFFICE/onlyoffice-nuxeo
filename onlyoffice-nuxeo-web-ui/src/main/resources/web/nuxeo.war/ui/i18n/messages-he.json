@@ -10,7 +10,8 @@
     "label.onlyoffice.settings.server.nuxeo-inner-url": "כתובת שרת לבקשות פנימיות של ONLYOFFICE Docs",
     "label.onlyoffice.settings.success": "ההגדרות נשמרו בהצלחה",
     "label.onlyoffice.settings.error": "אירעה שגיאה במהלך שמירת ההגדרות",
-    "label.onlyoffice.settings.validation.jwterror": "שגיאת אישור",
+    "label.onlyoffice.settings.load-error": "לא ניתן לטעון את ההגדרות",
+    "label.onlyoffice.settings.validation.url": "הכתובות חייבות להתחיל ב-http:// או https://",
     "label.onlyoffice.edit": "עריכה ב-ONLYOFFICE",
     "label.onlyoffice.view": "הצג ב-ONLYOFFICE",
     "label.onlyoffice.create": "צור עם ONLYOFFICE",
@@ -41,6 +42,8 @@
     "onlyoffice.service.convert.error.token": "טוקן לא חוקי",
     "onlyoffice.service.convert.error.connection": "שגיאת חיבור",
     "onlyoffice.service.convert.error.download_result": "שגיאה בהורדת הקובץ",
+    "onlyoffice.service.convert.error.ooxml_output_type": "שגיאה בקביעה אוטומטית של תבנית קובץ הפלט",
+    "onlyoffice.service.convert.error.size_limit_exceeded": "הקובץ גדול מדי להמרה",
 
     "onlyoffice.service.command.check.error-prefix": "שגיאה בניסיון לבדוק שירות פקודות CommandService ($)",
     "onlyoffice.service.command.error.no": "אין שגיאות",

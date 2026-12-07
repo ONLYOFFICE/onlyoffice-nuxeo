@@ -10,7 +10,8 @@
     "label.onlyoffice.settings.server.nuxeo-inner-url": "Adresse du serveur pour les demandes internes de ONLYOFFICE Docs",
     "label.onlyoffice.settings.success": "Les paramètres ont été sauvegardés avec succès",
     "label.onlyoffice.settings.error": "Une erreur s'est produite lors de la sauvegarde des paramètres",
-    "label.onlyoffice.settings.validation.jwterror": "Erreur d'autorisation",
+    "label.onlyoffice.settings.load-error": "Impossible de charger les paramètres",
+    "label.onlyoffice.settings.validation.url": "Les adresses doivent commencer par http:// ou https://",
     "label.onlyoffice.edit": "Modifier dans ONLYOFFICE",
     "label.onlyoffice.view": "Voir dans ONLYOFFICE",
     "label.onlyoffice.create": "Créer avec ONLYOFFICE",
@@ -41,6 +42,8 @@
     "onlyoffice.service.convert.error.token": "Jeton incorrect",
     "onlyoffice.service.convert.error.connection": "Erreur de connexion",
     "onlyoffice.service.convert.error.download_result": "Erreur de téléchargement du fichier de résultats",
+    "onlyoffice.service.convert.error.ooxml_output_type": "Erreur lors de la détermination automatique du format du fichier de sortie",
+    "onlyoffice.service.convert.error.size_limit_exceeded": "Le fichier est trop volumineux pour être converti",
 
     "onlyoffice.service.command.check.error-prefix": "Erreur lors de la vérification du CommandService ($).",
     "onlyoffice.service.command.error.no": "Aucune erreur",
