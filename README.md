@@ -49,17 +49,18 @@ The package allows to:
 
 You’ll need a running instance of ONLYOFFICE Docs (Document Server) that can communicate both ways with your Nuxeo server and is reachable by end-user browsers.
 
-#### ☁️ Option 1: ONLYOFFICE Docs Cloud
-No installation needed — just [register here](https://www.onlyoffice.com/docs-registration) and get instant access.
-Your registration email includes all required connection details, including the **Document Server address** and **JWT credentials**.
+#### ☁️ Option 1: ONLYOFFICE Docs Connect 
+
+No installation needed — just [register here](https://www.onlyoffice.com/signup).
 
 #### 🏠 Option 2: Self-hosted ONLYOFFICE Docs
+
 Install ONLYOFFICE Docs on your own infrastructure for full control.
 You have two main choices for the ONLYOFFICE Document Server:
 
 * **Community Edition (Free)**: Ideal for small teams and personal use.
   * The **recommended** installation method is [Docker](https://github.com/onlyoffice/Docker-DocumentServer).
-  * To install it on Debian, Ubuntu, or other derivatives, click [here](https://helpcenter.onlyoffice.com/docs/installation/docs-community-install-ubuntu.aspx).
+  * To install it on Debian, Ubuntu, or other derivatives, click [here](https://helpcenter.onlyoffice.com/docs/installation/community/linux/installing/install-ubuntu).
 * **Enterprise Edition**: Packed with professional features and scalability for larger organizations. To install, click [here](https://helpcenter.onlyoffice.com/docs/installation/enterprise).
 
 Community Edition vs Enterprise Edition comparison can be found [here](#onlyoffice-docs-editions).
@@ -71,7 +72,8 @@ Community Edition vs Enterprise Edition comparison can be found [here](#onlyoffi
 You have two options:
 
 ### Option A: Nuxeo Marketplace (recommended)
-Install directly from [Nuxeo Marketplace](https://connect.nuxeo.com/nuxeo/site/marketplace)
+
+Install directly from [Nuxeo Marketplace](https://connect.nuxeo.com/nuxeo/site/marketplace/package/onlyoffice-nuxeo)
 
 ### Option B: [nuxeoctl](https://doc.nuxeo.com/nxdoc/installing-a-new-package-on-your-instance/)
 
@@ -166,7 +168,7 @@ The table below will help you to make the right choice.
 | Pricing and licensing | Community Edition | Enterprise Edition |
 | ------------- | ------------- | ------------- |
 | | [Get it now](https://www.onlyoffice.com/download-community?utm_source=github&utm_medium=cpc&utm_campaign=GitHubNuxeo#docs-community)  | [Start Free Trial](https://www.onlyoffice.com/download?utm_source=github&utm_medium=cpc&utm_campaign=GitHubNuxeo#docs-enterprise)  |
-| Cost  | FREE  | [Go to the pricing page](https://www.onlyoffice.com/docs-enterprise-prices?utm_source=github&utm_medium=cpc&utm_campaign=GitHubNuxeo)  |
+| Cost  | FREE  | [Go to the pricing page](https://www.onlyoffice.com/pricing?utm_source=github&utm_medium=cpc&utm_campaign=GitHubNuxeo)  |
 | Number of users | up to 20 recommended | As in chosen pricing plan |
 | License | GNU AGPL v.3 | Proprietary |
 | **Support** | **Community Edition** | **Enterprise Edition** |
